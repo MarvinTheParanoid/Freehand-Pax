@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local secrets & environment
+.env
+.env.*
+
+# Freehand-Pax runtime state
+.agent/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
