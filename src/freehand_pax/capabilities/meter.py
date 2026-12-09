@@ -1,4 +1,18 @@
-"""TurnMeter capability: Per-turn resource telemetry injected at tail (Freehand Primitive #3)."""
+"""TurnMeter capability: Per-turn resource telemetry injected at tail.
+
+Article link: [FREEHAND #3 - a resource meter]. (Tags: see package docstring.)
+
+What we did and why:
+- Instead of an automatic threshold compactor that silently rewrites history
+  when context gets big, we just *tell the model* its turn count, context
+  fill, cost and elapsed time, and let it decide whether to prune
+  `.agent/context.md` (see editable_history.py), wrap up, or spend more.
+  [FREEHAND] argues this self-regulation beats harness-imposed policy for
+  frontier models.
+- The meter goes at the TAIL of the latest request, never the system prompt, so
+  the cacheable prefix (system prompt + earlier turns) is unchanged between
+  turns. Only the last message differs, keeping provider prompt caching hot.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +25,9 @@ from pydantic_ai import ModelRequestContext, RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
 
-# Sensible context-window defaults (tokens) by model substring
+# Sensible context-window defaults (tokens) by model substring.
+# The meter's ctx% is only useful if the denominator is roughly right, so we
+# infer it from the model name; override with `context_limit_tokens` if wrong.
 DEFAULT_CONTEXT_LIMITS: dict[str, int] = {
     "claude": 200_000,
     "gemini": 1_000_000,
@@ -111,7 +127,9 @@ class TurnMeter(AbstractCapability[Any]):
             else _infer_context_limit(model_name, self.default_context_limit)
         )
 
-        # Estimate current active context tokens
+        # [FREEHAND #3] ctx: how full the *active* context is. After the model
+        # prunes context.md the estimate shrinks, so the model sees the benefit
+        # of its own edit on the next turn (hence min(...) against the estimate).
         est_tokens = _estimate_tokens_from_messages(request_context.messages)
         if ctx.usage.input_tokens:
             # Blend/prefer actual last reported input_tokens if messages haven't shrunk drastically
@@ -130,6 +148,7 @@ class TurnMeter(AbstractCapability[Any]):
         )
 
         # Append meter to the tail of the latest ModelRequest (never the system prompt)
+        # so the cached prefix is untouched (see module docstring).
         messages = list(request_context.messages)
         if messages and isinstance(messages[-1], ModelRequest):
             last_req = messages[-1]

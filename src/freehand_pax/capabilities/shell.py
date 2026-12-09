@@ -1,4 +1,20 @@
-"""FreehandShell capability: Single bash tool with model-chosen timeout."""
+"""FreehandShell capability: Single bash tool with model-chosen timeout.
+
+Article link: [FREEHAND #1 - a shell]; large-output handling follows [HATCHERY].
+(Tag definitions live in the `freehand_pax` package docstring.)
+
+What we did and why:
+- ONE tool, `bash`, instead of read_file/edit_file/grep/list_files. [FREEHAND]
+  found specialised tool suites constrain frontier models that already know how
+  to use cat/sed/rg/git. Everything else (search, edits, querying memory.db,
+  editing context.md) goes through this one tool.
+- The *model* picks `timeout_seconds` per call. [FREEHAND] calls out fixed
+  timeouts as a harness crutch (long builds/tests get killed, or the model is
+  told to poll). We only clamp to a generous safety ceiling.
+- Output is never lost: the untruncated text is written to the raw log before
+  any inline truncation, so a head/tail preview in context costs nothing
+  ([HATCHERY]: do not discard at ingestion time; decide at query time).
+"""
 
 from __future__ import annotations
 
@@ -53,9 +69,14 @@ class FreehandShell(AbstractCapability[Any]):
         return self._toolset
 
     async def run_command(self, command: str, *, timeout_seconds: int = 60) -> str:
+        # [FREEHAND] model-owned timeout: honour the model's choice, bounded only
+        # by the safety ceiling (and a 1s floor so it can't be zero/negative).
         clamped_timeout = max(1, min(int(timeout_seconds), self.max_timeout_seconds))
         start = time.monotonic()
 
+        # `-l` login shell so the model sees the user's normal PATH/tooling.
+        # `start_new_session=True` puts the command in its own process group so a
+        # timeout can kill the whole tree (see killpg below), not just bash.
         proc = await asyncio.create_subprocess_exec(
             "/bin/bash",
             "-lc",
@@ -96,6 +117,10 @@ class FreehandShell(AbstractCapability[Any]):
             parts.append(f"--- stderr ---\n{stderr.rstrip()}")
         full_output = "\n".join(parts)
 
+        # [HATCHERY] log the FULL output first, immutably, before any truncation.
+        # This is why the return value below may safely shorten what the model sees.
+        # (RawEventLog.after_tool_execute skips `bash` because we log it here with
+        # richer metadata: exit code, duration, timeout.)
         event_id: int | None = None
         if self.raw_log is not None:
             event_id = self.raw_log.log_event(
@@ -114,6 +139,9 @@ class FreehandShell(AbstractCapability[Any]):
         if len(full_output) <= self.max_inline_chars:
             return full_output
 
+        # Soft cap to protect active context. Head+tail preview plus a pointer to
+        # events.id lets the model pull any slice back via `sqlite3` (query-time
+        # retrieval over the raw log, per [HATCHERY]) rather than us pre-summarising.
         half = self.max_inline_chars // 2
         omitted = len(full_output) - (half * 2)
         pointer = (

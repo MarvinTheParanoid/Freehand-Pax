@@ -1,4 +1,10 @@
-"""Lightweight fallback CLI for running Freehand-Pax directly without Pax TUI."""
+"""Lightweight fallback CLI for running Freehand-Pax directly without Pax TUI.
+
+Kept intentionally thin: it adds no behaviour of its own, in line with
+[FREEHAND] (the harness should not prescribe). `/clear` only resets the in-memory
+active history; the raw log (.agent/memory.db) is preserved per [HATCHERY].
+Tag definitions: see the `freehand_pax` package docstring.
+"""
 
 from __future__ import annotations
 

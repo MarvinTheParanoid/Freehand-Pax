@@ -1,4 +1,25 @@
-"""EditableHistory capability: Model-owned active context file (Freehand Primitive #2)."""
+"""EditableHistory capability: Model-owned active context file.
+
+Article link: [FREEHAND #2 - the model's own editable memory]; safety of edits
+relies on [HATCHERY]'s raw log. (Tags: see package docstring.)
+
+What we did and why:
+- No automatic compaction (TieredCompaction / SummarizingCompaction / etc.).
+  [FREEHAND] found harness-triggered summarisation at a token threshold is a
+  cage for frontier models: it decides *when* and *what* to forget, blindly.
+  Here the active context is mirrored to `.agent/context.md` as plain text and
+  the model can prune/condense/delete turn blocks itself with ordinary bash
+  (cat/sed/python), guided by the TurnMeter's ctx% reading.
+- Pruning is safe because nothing is truly lost: every original turn is already
+  in the append-only RawEventLog, and each edit is logged as a `context_edit`
+  event, so the model can always recover details with sqlite3 ([HATCHERY]).
+- Fast path = no-op. If context.md is byte-identical to what we last wrote, the
+  original message objects pass through untouched, so provider prompt-prefix
+  caches are not invalidated. Only an actual model edit pays that cost.
+- `repair_tool_pairing` exists purely because model edits can orphan a tool
+  call or its return, which Anthropic/OpenAI/Google APIs reject. This is the one
+  piece of defensive scaffolding; it enforces API validity, not behaviour.
+"""
 
 from __future__ import annotations
 
@@ -172,6 +193,10 @@ class EditableHistory(AbstractCapability[Any]):
         edited_text: str,
         current_messages: list[ModelMessage],
     ) -> list[ModelMessage]:
+        # Turns whose body is unchanged reuse the ORIGINAL message objects (keeps
+        # tool-call parts, ids and provider metadata intact); only edited blocks
+        # are downgraded to plain text. Messages added since the last render
+        # (new_tail) are always preserved so an edit can't drop the current prompt.
         parsed_turns = parse_context_markdown(edited_text)
         if not parsed_turns:
             # If file was completely cleared or malformed, keep only newly appended tail
@@ -205,10 +230,15 @@ class EditableHistory(AbstractCapability[Any]):
     ) -> ModelRequestContext:
         messages = list(request_context.messages)
 
+        # Compare disk to the hash of what we last wrote. Equal -> the model did
+        # not edit its context, so fall through to the no-op path (cache stays hot).
         if self._last_hash is not None and self.context_path.is_file():
             disk_text = self.context_path.read_text(encoding="utf-8")
             disk_hash = _sha256(disk_text)
             if disk_hash != self._last_hash:
+                # [FREEHAND #2] The model changed its own memory: honour it, then
+                # record the edit in the raw log so nothing is unrecoverable
+                # ([HATCHERY]).
                 before_count = len(messages)
                 messages = self._reconcile_edits(disk_text, messages)
                 request_context.messages = messages

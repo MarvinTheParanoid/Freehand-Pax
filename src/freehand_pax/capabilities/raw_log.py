@@ -1,4 +1,25 @@
-"""RawEventLog capability: Immutable SQLite + FTS5 event log (Hatchery Bitter Lesson)."""
+"""RawEventLog capability: Immutable SQLite + FTS5 event log.
+
+Article link: [HATCHERY] "The Bitter Lesson for Agent Memory". (Tags: see package
+docstring.)
+
+What we did and why:
+- There is NO ingestion-time memory pipeline here: no fact extraction, no
+  embeddings, no graph, no background summariser. [HATCHERY] found those
+  discard context before anyone knows what will matter, and lost to a plain raw
+  log on both accuracy and cost for frontier models.
+- Instead we append every user prompt, assistant reply, tool call, untruncated
+  tool return and context edit to SQLite, and index it with FTS5. Retrieval
+  happens at query time, driven by the model, which writes its own SQL / MATCH
+  queries through `bash` + `sqlite3`. We deliberately expose no `query_memory`
+  tool (see SPEC.md section 8, "Memory Access").
+- Append-only: nothing here UPDATEs or DELETEs. Even when the model prunes its
+  active context (EditableHistory, [FREEHAND #2]) the raw record survives, so
+  "forgetting" from context is always reversible by querying this DB.
+- `timestamp`, `session_id` and the autoincrement `id` are stored so the model
+  can resolve stale-vs-current facts itself (e.g. ORDER BY id DESC) instead of
+  us maintaining "current facts" that can rot ([HATCHERY] stale-fact warning).
+"""
 
 from __future__ import annotations
 
@@ -23,6 +44,11 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.tools import ToolDefinition
 
+# Schema mirrors SPEC.md section 4.5. The model reads this directly with sqlite3,
+# so column names are part of the prompt contract (see prompt.py "Immutable Memory").
+# `events_fts` is an external-content FTS5 table (content='events') so text is
+# stored once; the trigger keeps the index in sync on every append. There is no
+# UPDATE/DELETE trigger on purpose: the log is append-only.
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
@@ -95,6 +121,9 @@ class RawEventLog(AbstractCapability[Any]):
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # WAL + busy_timeout: the model may run `sqlite3 .agent/memory.db` in bash
+        # while this process is writing; WAL lets readers and the writer coexist
+        # (SPEC.md section 6, "SQLite lock contention").
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -148,7 +177,11 @@ class RawEventLog(AbstractCapability[Any]):
             return dict(row) if row is not None else None
 
     def search(self, query: str, *, limit: int = 20) -> list[dict[str, Any]]:
-        """Run an FTS5 MATCH query ordered by BM25 relevance."""
+        """Run an FTS5 MATCH query ordered by BM25 relevance.
+
+        Convenience for tests/programmatic use only. The model itself is expected
+        to query via `sqlite3` in bash ([HATCHERY]: inference-time retrieval).
+        """
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -173,7 +206,9 @@ class RawEventLog(AbstractCapability[Any]):
         self.ensure_session(model=model_name)
         self._turn += 1
 
-        # Log any new UserPromptPart entries in the latest ModelRequest
+        # Log any new UserPromptPart entries in the latest ModelRequest.
+        # Runs before TurnMeter in capability order, so the injected [meter] line
+        # is not recorded as if the user had typed it.
         if request_context.messages:
             last_msg: ModelMessage = request_context.messages[-1]
             if isinstance(last_msg, ModelRequest):
@@ -228,7 +263,8 @@ class RawEventLog(AbstractCapability[Any]):
         result: Any,
     ) -> Any:
         # FreehandShell logs its own untruncated output with exit_code metadata;
-        # log any other tool outputs here so every tool is covered.
+        # log any other tool outputs here so every tool is covered ([HATCHERY]:
+        # the log is the complete source of truth, including tools added later).
         if call.tool_name != "bash":
             self.log_event(
                 role="tool_return",
